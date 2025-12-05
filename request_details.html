@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container">
+    <h1>Request Details for Instance: {{ details[0].iiq_req_id if details else 'Unknown' }}</h1>
+    <a href="{{ url_for('user_actions', display_name=display_name) }}" class="btn btn-secondary mb-3">Back to User
+        Actions</a>
+
+    {% if details %}
+    <table class="table table-striped">
+        <thead>
+            <tr>
+                {% for key in details[0].keys() %}
+                <th>{{ key }}</th>
+                {% endfor %}
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in details %}
+            <tr>
+                {% for value in row.values() %}
+                <td>{{ value }}</td>
+                {% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>No details found for this request instance.</p>
+    {% endif %}
+</div>
+{% endblock %}

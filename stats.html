@@ -1,0 +1,59 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<h1>Account Statistics</h1>
+<div class="chart-container">
+    <canvas id="accountChart"></canvas>
+</div>
+
+<script>
+    const statsData = {{ stats | tojson }};
+    const labels = statsData.map(item => item.name);
+    const data = statsData.map(item => item.count);
+
+    const ctx = document.getElementById('accountChart').getContext('2d');
+    const accountChart = new Chart(ctx, {
+        type: 'bar',
+        data: {
+            labels: labels,
+            datasets: [{
+                label: 'Number of Users',
+                data: data,
+                backgroundColor: 'rgba(0, 255, 157, 0.5)',
+                borderColor: 'rgba(0, 255, 157, 1)',
+                borderWidth: 1
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: {
+                y: {
+                    beginAtZero: true,
+                    grid: {
+                        color: 'rgba(255, 255, 255, 0.1)'
+                    },
+                    ticks: {
+                        color: '#e0e0e0'
+                    }
+                },
+                x: {
+                    grid: {
+                        display: false
+                    },
+                    ticks: {
+                        color: '#e0e0e0'
+                    }
+                }
+            },
+            plugins: {
+                legend: {
+                    labels: {
+                        color: '#e0e0e0'
+                    }
+                }
+            }
+        }
+    });
+</script>
+{% endblock %}

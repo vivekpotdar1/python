@@ -1,0 +1,41 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="container">
+    <h1>Audit Actions for {{ display_name }}</h1>
+    <a href="{{ url_for('user_detail', display_name=display_name) }}" class="btn btn-secondary mb-3">Back to User
+        Details</a>
+
+    {% if actions %}
+    <table class="table table-striped">
+        <thead>
+            <tr>
+                <th>Action</th>
+                <th>Application</th>
+                <th>Instance</th>
+                <th>Attribute Name</th>
+                <th>Attribute Value</th>
+                <th>Manager Approved</th>
+                <th>Escalation Owner Approved</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for action in actions %}
+            <tr>
+                <td>{{ action.action }}</td>
+                <td>{{ action.application }}</td>
+                <td><a href="{{ url_for('request_details', instance_id=action.instance, display_name=display_name) }}">{{
+                        action.instance }}</a></td>
+                <td>{{ action.attribute_name }}</td>
+                <td>{{ action.attribute_value }}</td>
+                <td>{{ action.isMgrApproved }}</td>
+                <td>{{ action.isEscalationOwnApproved }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p>No audit actions found for this user.</p>
+    {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,15 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<h1>User Directory</h1>
+<div class="user-grid">
+    {% for user in users %}
+    <div class="user-card">
+        <a href="{{ url_for('user_detail', display_name=user.displayName) }}">
+            {{ user.displayName }}
+        </a>
+        <small>{{ user.email }}</small>
+    </div>
+    {% endfor %}
+</div>
+{% endblock %}

@@ -1,0 +1,28 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="card">
+    <h1>{{ user.displayName }}</h1>
+    <table>
+        <tbody>
+            {% for key, value in user.items() %}
+            <tr>
+                <td><strong>{{ key }}</strong></td>
+                <td>
+                    {% if key == 'manager_name' or key == 'escalation_manager' %}
+                    <a href="{{ url_for('user_detail', display_name=value) }}">{{ value }}</a>
+                    {% else %}
+                    {{ value }}
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    <br>
+    <div style="display: flex; justify-content: space-between;">
+        <a href="{{ url_for('index') }}" class="btn">Back to List</a>
+        <a href="{{ url_for('user_actions', display_name=user.displayName) }}" class="btn">Show Actions</a>
+    </div>
+</div>
+{% endblock %}
