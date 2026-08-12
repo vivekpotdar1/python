@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+===============================================================================
+ SailPoint IdentityIQ - Object Dependency & Orphan Analyzer
+===============================================================================
+
+ WHAT IT DOES
+ ------------
+ Reads a folder of IIQ export XML files, works out which objects depend on
+ which, and writes:
+
+   * <output>.xlsx  - Tab 1 "Parent-Child Relationships"
+                      Tab 2 "Unused Objects"
+                      Tab 3 "Summary"   (optional, --no-summary to skip)
+
+ HOW IT WORKS
+ ------------
+ Every object found becomes a node. References between them become edges:
+
+   1. <Reference class="sailpoint.object.Rule" name="X"/>      -> edge to Rule X
+   2. <entry key="buildMapRule" value="X"/>                    -> edge to Rule X
+      (any entry whose value equals a known object name)
+   3. <entry key="applications" value="A, B"/>                 -> comma-split
+   4. Object names quoted inside BeanShell source              -> optional,
+      controlled by TEXT_SCAN_TYPES (catches rule libraries)
+
+ Edges that point AT a root type get inverted, because a child declaring its
+ parent ("this task runs against application X") is really the parent owning
+ the child. Everything is then reachable-from-roots by simple traversal, so
+ indirect chains (App -> Task -> Rule -> Rule Library) fall out for free.
+
+ Anything never reached from a root object is reported as unused.
+
+ USAGE
+ -----
+   python iiq_dependency_analyzer.py                       # current folder
+   python iiq_dependency_analyzer.py -i C:\\iiq\\exports
+   python iiq_dependency_analyzer.py -i exports -o MyReport
+   python iiq_dependency_analyzer.py --root-type Application --root-type Bundle
+   python iiq_dependency_analyzer.py --only Application Rule TaskDefinition
+   python iiq_dependency_analyzer.py --no-text-scan -v
+
+ ADDING A NEW OBJECT TYPE (e.g. Workflow)
+ ----------------------------------------
+ Just put the export file in the folder. Auto-discovery picks up any top-level
+ <Workflow name="..."> element. Only edit CONFIG if you want special handling
+ (a new parent type, a new "applications"-style key, or text scanning).
+
+ REQUIREMENTS
+ ------------
+   pip install openpyxl          (the only dependency)
+ Python 3.7+. XML parsing uses the standard library.
+===============================================================================
+"""
+
+import argparse
+import glob
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from collections import defaultdict, deque, Counter, OrderedDict
+
+# =============================================================================
+#  CONFIG - edit this block to customise behaviour
+# =============================================================================
+
+CONFIG = {
+
+    # -- Which object types are PARENTS (the things everything should hang off).
+    #    Add more here if you later want, say, Bundle to also be a root.
+    "root_types": ["Application"],
+
+    # -- Restrict the analysis to these types. Empty list = auto-discover
+    #    every top-level object type found in the XML files.
+    #    The --only command line flag overrides this.
+    "include_types": [],
+
+    # -- Types never treated as objects even if found (referenced constantly,
+    #    not interesting for orphan analysis).
+    "exclude_types": ["Identity", "Scope", "Attributes", "Schema"],
+
+    # -- File patterns to read from the input folder.
+    "file_patterns": ["*.xml", "*.XML"],
+
+    # -- Entry keys that legitimately point at a ROOT object by name.
+    #    Anything else matching a root name by coincidence is ignored, which
+    #    stops e.g. value="Employee" in an unrelated field creating a fake link.
+    "root_link_keys": [
+        "applications", "application", "applicationName", "applicationNames",
+        "targetApplications", "sourceApplication",
+    ],
+
+    # -- Values in these keys may hold several names separated by commas.
+    "multi_value_keys": ["applications", "applicationNames", "targetApplications"],
+
+    # -- An attribute value is only accepted as naming an object of type T if
+    #    the entry key looks plausible for T. Without this, a value that
+    #    coincidentally equals an object name (operationType="Account
+    #    Aggregation") creates a phantom link. Key matching is case-insensitive
+    #    substring. Types not listed here default to their own lowercased name,
+    #    so a new type Workflow automatically expects keys like "workflow".
+    "value_key_hints": {
+        "Rule": ["rule"],
+        "CorrelationConfig": ["correlationconfig", "config"],
+        "TaskDefinition": ["task"],
+        "Workflow": ["workflow"],
+        "Form": ["form"],
+        "Bundle": ["role", "bundle"],
+        "Policy": ["policy"],
+        "EmailTemplate": ["emailtemplate", "template"],
+    },
+    #    Set False (or pass --loose) to accept any key. More links, more noise.
+    "strict_value_keys": True,
+
+    # -- Types whose source code is scanned for quoted names of other objects.
+    #    Catches rule libraries called from BeanShell. Set to [] (or use
+    #    --no-text-scan) if it produces false positives on your data.
+    "text_scan_types": ["Rule", "Workflow"],
+
+    # -- ...and only names of THESE types are looked for in that source.
+    #    Keeps the scan aimed at rule libraries instead of matching any name.
+    "text_scan_target_types": ["Rule"],
+
+    # -- Names shorter than this are never matched by the text scan; short or
+    #    generic names ("All Objects") would otherwise match by accident.
+    "min_text_scan_length": 6,
+
+    # -- References sitting under these elements are IGNORED. They point
+    #    "upwards" or sideways (a task naming its template, an object naming
+    #    its owner) and are not ownership links.
+    "ignore_reference_contexts": ["Parent", "Owner", "Signature", "Certifier",
+                                  "ApplicationScorecard"],
+
+    # -- XML elements whose tag names are noise when describing where a
+    #    reference was found.
+    "context_skip_tags": ["value", "List", "Map", "Attributes", "sailpoint",
+                          "Reference", "ReferencedRules"],
+}
+
+
+# -- Status classification for objects that were NOT reached from a root.
+#    Return (status, note) or None to fall through to the default.
+#    Add your own branches here as you bring in new object types.
+def classify_unused(obj, root_label):
+    """obj is an IIQObject: .type .name .subtype .attrs .entry_keys"""
+
+    # Out-of-the-box task templates carry template="true"
+    if obj.attrs.get("template") == "true":
+        return ("Template / System Task",
+                'Out-of-the-box template (template="true") - not %s-scoped' % root_label)
+
+    if obj.type == "TaskDefinition":
+        link_keys = [k for k in CONFIG["root_link_keys"] if k in obj.entry_keys]
+        if not link_keys:
+            return ("Global/System Task",
+                    'No "applications" key - global by design (reports, refresh, housekeeping)')
+        return ("Not linked to any %s" % root_label,
+                'Has an "%s" key but no value matching a known %s'
+                % (link_keys[0], root_label))
+
+    return None  # -> default status
+
+
+# =============================================================================
+#  Object model
+# =============================================================================
+
+class IIQObject(object):
+    __slots__ = ("type", "name", "subtype", "attrs", "element", "text",
+                 "source_file", "entry_keys")
+
+    def __init__(self, otype, name, attrs, element, text, source_file):
+        self.type = otype
+        self.name = name
+        self.attrs = attrs or {}
+        self.subtype = self.attrs.get("type", "") or ""
+        self.element = element          # None if the chunk could not be parsed
+        self.text = text
+        self.source_file = os.path.basename(source_file)
+        self.entry_keys = set()
+
+    @property
+    def key(self):
+        return (self.type, self.name)
+
+
+class Edge(object):
+    __slots__ = ("src", "dst", "location", "method")
+
+    def __init__(self, src, dst, location, method):
+        self.src = src              # (type, name)
+        self.dst = dst
+        self.location = location    # entry key or XML element path
+        self.method = method        # how it was detected
+
+
+# =============================================================================
+#  Loading
+# =============================================================================
+
+TOP_LEVEL_RE = re.compile(r"<([A-Z][A-Za-z0-9_]*)\b[^>]*?(/?)>", re.S)
+
+
+def load_files(input_dir, verbose=False):
+    """Return list of IIQObject. Falls back to regex splitting when a file is
+    not well-formed XML (unescaped < > in BeanShell will do that)."""
+    paths = []
+    for pat in CONFIG["file_patterns"]:
+        paths.extend(glob.glob(os.path.join(input_dir, pat)))
+    paths = sorted(set(paths))
+    if not paths:
+        sys.exit("ERROR: no XML files found in: %s" % input_dir)
+
+    objects = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except Exception as exc:                     # unreadable file
+            print("  ! skipped %s (%s)" % (os.path.basename(path), exc))
+            continue
+
+        parsed, mode = _parse_file(path, raw)
+        objects.extend(parsed)
+        if verbose or True:
+            print("  read %-45s %4d objects  [%s]"
+                  % (os.path.basename(path), len(parsed), mode))
+    return objects
+
+
+def _parse_file(path, raw):
+    """Try real XML first; fall back to chunk-splitting."""
+    try:
+        root = ET.fromstring(raw)
+        out = []
+        for child in root:
+            name = child.get("name")
+            if not name:
+                continue
+            out.append(IIQObject(child.tag, name, dict(child.attrib), child,
+                                 None, path))
+        if out:
+            return out, "xml"
+    except ET.ParseError:
+        pass
+    return _parse_file_fallback(path, raw), "recovered"
+
+
+def _parse_file_fallback(path, raw):
+    """Split on top-level <Tag ...> ... </Tag> blocks and parse each alone, so
+    one malformed object cannot destroy the whole file."""
+    out = []
+    for match in re.finditer(r"^<([A-Z][A-Za-z0-9_]*)\b", raw, re.M):
+        tag = match.group(1)
+        if tag in ("sailpoint", "ImportAction"):
+            continue
+        close = raw.find("</%s>" % tag, match.start())
+        if close == -1:
+            continue
+        chunk = raw[match.start():close + len(tag) + 3]
+        nm = re.search(r'\bname="([^"]*)"', chunk[:chunk.find(">") + 1])
+        if not nm:
+            continue
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', chunk[:chunk.find(">") + 1]))
+        try:
+            el = ET.fromstring(chunk)
+        except ET.ParseError:
+            el = None                    # reference extraction falls back to regex
+        out.append(IIQObject(tag, nm.group(1), attrs, el, chunk, path))
+    return out
+
+
+# =============================================================================
+#  Reference extraction
+# =============================================================================
+
+def _context_of(el, parent_map, root_el):
+    """Readable location: nearest entry key, else element path."""
+    chain, cur = [], el
+    while cur is not root_el and cur in parent_map:
+        cur = parent_map[cur]
+        if cur.tag == "entry" and cur.get("key"):
+            return cur.get("key")
+        if cur.tag not in CONFIG["context_skip_tags"]:
+            chain.append(cur.tag)
+    return " / ".join(reversed(chain)) if chain else "(object root)"
+
+
+def _key_allows_type(key, otype):
+    """Is this entry key a plausible holder of a reference to otype?"""
+    if not CONFIG.get("strict_value_keys", True):
+        return True
+    hints = CONFIG["value_key_hints"].get(otype, [otype.lower()])
+    k = key.lower()
+    return any(h in k for h in hints)
+
+
+def extract_edges(obj, index, root_types, text_scan=True):
+    """index: name -> set of types that own that name."""
+    edges, seen = [], set()
+
+    def add(dst_type, dst_name, location, method):
+        if (dst_type, dst_name) == obj.key:
+            return
+        sig = (dst_type, dst_name, location)
+        if sig in seen:
+            return
+        seen.add(sig)
+        edges.append(Edge(obj.key, (dst_type, dst_name), location, method))
+
+    def accept_value(key, value, location, method):
+        """A raw attribute value that might name another object."""
+        for candidate in ([v.strip() for v in value.split(",")]
+                          if key in CONFIG["multi_value_keys"] else [value]):
+            if not candidate:
+                continue
+            for otype in index.get(candidate, ()):
+                # a root can only be named through an approved key
+                if otype in root_types:
+                    if key not in CONFIG["root_link_keys"]:
+                        continue
+                elif not _key_allows_type(key, otype):
+                    continue
+                add(otype, candidate, location or key, method)
+
+    if obj.element is not None:
+        el_root = obj.element
+        pmap = {c: p for p in el_root.iter() for c in p}
+
+        ignore_ctx = set(CONFIG["ignore_reference_contexts"])
+
+        def under_ignored(el):
+            cur = el
+            while cur in pmap:
+                cur = pmap[cur]
+                if cur.tag in ignore_ctx:
+                    return True
+            return False
+
+        for ref in el_root.iter("Reference"):
+            if under_ignored(ref):
+                continue
+            cls = (ref.get("class") or "").split(".")[-1]
+            nm = ref.get("name")
+            if nm and cls and cls in {t for ts in index.values() for t in ts}:
+                if nm in index and cls in index[nm]:
+                    add(cls, nm, _context_of(ref, pmap, el_root), "<Reference> tag")
+
+        for entry in el_root.iter("entry"):
+            key = entry.get("key") or "(entry)"
+            obj.entry_keys.add(key)
+            val = entry.get("value")
+            if val:
+                accept_value(key, val, key, "entry value")
+
+    else:
+        # --- regex fallback for unparseable chunks -------------------------
+        body = obj.text or ""
+        for tag in CONFIG["ignore_reference_contexts"]:
+            body = re.sub(r"<%s\b.*?</%s>" % (tag, tag), "", body, flags=re.S)
+        for cls, nm in re.findall(
+                r'<Reference[^>]*class="sailpoint\.object\.(\w+)"[^>]*name="([^"]+)"', body):
+            if nm in index and cls in index[nm]:
+                add(cls, nm, "(recovered)", "<Reference> tag")
+        for key, val in re.findall(r'<entry key="([^"]+)" value="([^"]*)"', body):
+            obj.entry_keys.add(key)
+            if val:
+                accept_value(key, val, key, "entry value")
+
+    # --- names quoted inside source code (rule libraries etc.) -------------
+    if text_scan and obj.type in CONFIG["text_scan_types"]:
+        body = obj.text
+        if body is None and obj.element is not None:
+            body = ET.tostring(obj.element, encoding="unicode")
+        if body:
+            targets = set(CONFIG["text_scan_target_types"])
+            for name, types in index.items():
+                if len(name) < CONFIG["min_text_scan_length"] or name == obj.name:
+                    continue
+                if '"%s"' % name not in body:
+                    continue
+                for otype in types:
+                    if otype in root_types or otype not in targets:
+                        continue          # too risky by text alone
+                    add(otype, name, "named in source", "text scan")
+    return edges
+
+
+# =============================================================================
+#  Graph + reachability
+# =============================================================================
+
+def build_graph(objects, root_types, text_scan=True):
+    index = defaultdict(set)
+    for o in objects:
+        index[o.name].add(o.type)
+
+    edges = []
+    for o in objects:
+        edges.extend(extract_edges(o, index, root_types, text_scan))
+
+    # invert edges that point at a root: the child names its parent
+    final = []
+    for e in edges:
+        if e.dst[0] in root_types and e.src[0] not in root_types:
+            final.append(Edge(e.dst, e.src, e.location, e.method))
+        else:
+            final.append(e)
+    return final
+
+
+def traverse(objects, edges, root_types):
+    """Breadth-first from every root. Returns reached -> dict of details."""
+    by_key = {o.key: o for o in objects}
+    out = defaultdict(list)
+    for e in edges:
+        out[e.src].append(e)
+
+    reached = {}
+    for o in objects:
+        if o.type not in root_types:
+            continue
+        q = deque([(o.key, 0, [o.name], None, None)])
+        while q:
+            node, depth, path, loc, method = q.popleft()
+            if depth > 0 and node not in reached:
+                if depth == 1:
+                    link = "Direct"
+                else:
+                    via = path[-2].split(":", 1)[0] if len(path) > 1 else ""
+                    link = "Indirect (via %s)" % (
+                        by_key[(_type_of(path[-2], by_key))].type
+                        if False else _via_label(path, by_key))
+                reached[node] = dict(root=o.name, depth=depth, link=link,
+                                     path=" -> ".join(path), location=loc,
+                                     method=method)
+            if depth > 12:
+                continue
+            for e in out.get(node, ()):
+                if e.dst not in reached and e.dst != o.key:
+                    q.append((e.dst, depth + 1, path + [e.dst[1]],
+                              e.location, e.method))
+    return reached
+
+
+def _type_of(name, by_key):
+    for (t, n) in by_key:
+        if n == name:
+            return (t, n)
+    return None
+
+
+def _via_label(path, by_key):
+    """Describe the hop before the last one, e.g. 'via TaskDefinition'."""
+    if len(path) < 2:
+        return "chain"
+    prev = path[-2]
+    for (t, n) in by_key:
+        if n == prev:
+            return t
+    return "chain"
+
+
+# =============================================================================
+#  Report rows
+# =============================================================================
+
+def build_rows(objects, edges, reached, root_types):
+    by_key = {o.key: o for o in objects}
+    root_label = root_types[0]
+
+    rel_rows = []
+    for key, info in reached.items():
+        o = by_key.get(key)
+        if o is None or o.type in root_types:
+            continue
+        rel_rows.append(OrderedDict([
+            ("Parent Object Name", info["root"]),
+            ("Parent Object Type", root_label),
+            ("Child Object Type", o.type),
+            ("Child Object Name", o.name),
+            ("Child Object Sub-Type", o.subtype),
+            ("Dependency Type", info["link"]),
+            ("Referenced At (Key / Element)", info["location"] or ""),
+            ("Reference Method", info["method"] or ""),
+            ("Dependency Path", info["path"]),
+            ("Source File", o.source_file),
+        ]))
+    rel_rows.sort(key=lambda r: (r["Parent Object Name"].lower(),
+                                 r["Child Object Type"],
+                                 r["Child Object Name"].lower()))
+
+    # roots that own nothing
+    owning = {r["Parent Object Name"] for r in rel_rows}
+    for o in objects:
+        if o.type in root_types and o.name not in owning:
+            rel_rows.append(OrderedDict([
+                ("Parent Object Name", o.name),
+                ("Parent Object Type", o.type),
+                ("Child Object Type", "(none)"),
+                ("Child Object Name", "- No child objects found -"),
+                ("Child Object Sub-Type", o.subtype),
+                ("Dependency Type", "None"),
+                ("Referenced At (Key / Element)", ""),
+                ("Reference Method", ""),
+                ("Dependency Path", o.name),
+                ("Source File", o.source_file),
+            ]))
+
+    # who references whom, for the notes column
+    referenced_by = defaultdict(list)
+    for e in edges:
+        referenced_by[e.dst].append(e.src)
+
+    unused_rows = []
+    for o in objects:
+        if o.type in root_types or o.key in reached:
+            continue
+        result = classify_unused(o, root_label)
+        if result:
+            status, note = result
+        else:
+            status = "Not linked to any %s" % root_label
+            refs = [s for s in referenced_by.get(o.key, []) if s not in reached]
+            if refs:
+                pretty = sorted({"%s '%s'" % (t, n) for t, n in refs})
+                note = ("Only referenced by unlinked object(s): "
+                        + ", ".join(pretty[:4])
+                        + (" ..." if len(pretty) > 4 else ""))
+            else:
+                note = ("No reference found from any %s, %s-linked object, "
+                        "or linked chain" % (root_label, root_label))
+        unused_rows.append(OrderedDict([
+            ("Object Type", o.type),
+            ("Object Name", o.name),
+            ("Object Sub-Type", o.subtype),
+            ("Status", status),
+            ("Reason / Notes", note),
+            ("Source File", o.source_file),
+        ]))
+
+    type_order = {t: i for i, t in enumerate(
+        sorted({o.type for o in objects if o.type not in root_types}))}
+    unused_rows.sort(key=lambda r: (type_order.get(r["Object Type"], 99),
+                                    r["Status"], r["Object Name"].lower()))
+    return rel_rows, unused_rows
+
+
+def build_summary(objects, reached, unused_rows, root_types):
+    counts = Counter(o.type for o in objects)
+    reached_counts = Counter(t for (t, _n) in reached)
+    rows = []
+    for t in sorted(counts):
+        if t in root_types:
+            rows.append([t + "  (parent)", counts[t], "-", "-"])
+        else:
+            rows.append([t, counts[t], reached_counts.get(t, 0),
+                         counts[t] - reached_counts.get(t, 0)])
+    status_rows = sorted(Counter(r["Status"] for r in unused_rows).items(),
+                         key=lambda x: -x[1])
+    return rows, status_rows
+
+
+# =============================================================================
+#  Excel
+# =============================================================================
+
+def write_excel(path, rel_rows, unused_rows, summary_rows, status_rows,
+                want_summary=True):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    NAVY, GREY = "1F3864", "F2F2F2"
+    thin = Side(style="thin", color="B4B4B4")
+    BORDER = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    wb = Workbook()
+
+    def sheet(ws, headers, rows, widths, wrap_from):
+        ws.append(["Sr No"] + headers)
+        for i, r in enumerate(rows, 1):
+            ws.append([i] + [r[h] for h in headers])
+        for c, w in enumerate([7] + widths, 1):
+            ws.column_dimensions[get_column_letter(c)].width = w
+        for cell in ws[1]:
+            cell.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor=NAVY)
+            cell.alignment = Alignment(vertical="center", horizontal="center",
+                                       wrap_text=True)
+            cell.border = BORDER
+        ws.row_dimensions[1].height = 30
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                cell.font = Font(name="Arial", size=10)
+                cell.border = BORDER
+                cell.alignment = Alignment(vertical="top",
+                                           wrap_text=cell.column >= wrap_from)
+            if row[0].row % 2 == 0:
+                for cell in row:
+                    cell.fill = PatternFill("solid", fgColor=GREY)
+        ws.freeze_panes = "A2"
+        if ws.max_row > 1:
+            ws.auto_filter.ref = ws.dimensions
+
+    ws1 = wb.active
+    ws1.title = "Parent-Child Relationships"
+    sheet(ws1, list(rel_rows[0].keys()) if rel_rows else ["Parent Object Name"],
+          rel_rows, [30, 20, 20, 44, 22, 30, 30, 20, 58, 30], 7)
+
+    ws2 = wb.create_sheet("Unused Objects")
+    sheet(ws2, list(unused_rows[0].keys()) if unused_rows else ["Object Type"],
+          unused_rows, [20, 50, 24, 30, 78, 30], 5)
+
+    if want_summary:
+        ws3 = wb.create_sheet("Summary")
+        ws3.append(["Object Type", "Total in export",
+                    "Linked to a parent", "Not linked"])
+        for r in summary_rows:
+            ws3.append(r)
+        ws3.append([])
+        ws3.append(["Unused breakdown by status", "Count"])
+        for k, v in status_rows:
+            ws3.append([k, v])
+        for c, w in enumerate([44, 18, 20, 16], 1):
+            ws3.column_dimensions[get_column_letter(c)].width = w
+        for row in ws3.iter_rows():
+            for cell in row:
+                cell.font = Font(name="Arial", size=10)
+                cell.border = BORDER
+        for cell in ws3[1]:
+            cell.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor=NAVY)
+        hdr = len(summary_rows) + 3
+        for cell in ws3[hdr]:
+            if cell.value:
+                cell.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor=NAVY)
+
+    wb.save(path)
+    return path
+
+
+# =============================================================================
+#  Main
+# =============================================================================
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="SailPoint IdentityIQ object dependency & orphan analyzer",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-i", "--input-dir", default=".",
+                    help="folder holding the exported XML files (default: current)")
+    ap.add_argument("-o", "--output", default="IIQ_Object_Dependency_Analysis",
+                    help="output file name without extension")
+    ap.add_argument("-d", "--output-dir", default=None,
+                    help="where to write the report (default: input folder)")
+    ap.add_argument("--root-type", action="append", default=None,
+                    help="parent object type; repeatable (default: Application)")
+    ap.add_argument("--only", nargs="+", default=None,
+                    help="restrict analysis to these object types")
+    ap.add_argument("--no-summary", action="store_true", help="skip the Summary tab")
+    ap.add_argument("--loose", action="store_true",
+                    help="accept any entry key as a reference holder "
+                         "(more links found, more false positives)")
+    ap.add_argument("--no-text-scan", action="store_true",
+                    help="do not scan rule source for quoted object names")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    if args.loose:
+        CONFIG["strict_value_keys"] = False
+    root_types = args.root_type or CONFIG["root_types"]
+    include = args.only or CONFIG["include_types"]
+    in_dir = os.path.abspath(args.input_dir)
+    out_dir = os.path.abspath(args.output_dir or in_dir)
+    if not os.path.isdir(out_dir):
+        os.makedirs(out_dir)
+
+    print("\nIIQ Object Dependency Analyzer")
+    print("=" * 66)
+    print("Input folder : %s" % in_dir)
+    print("Parent type  : %s" % ", ".join(root_types))
+    print("-" * 66)
+
+    objects = load_files(in_dir, args.verbose)
+
+    objects = [o for o in objects if o.type not in CONFIG["exclude_types"]]
+    if include:
+        objects = [o for o in objects if o.type in include]
+    if not objects:
+        sys.exit("ERROR: no usable objects found. Check --only / exclude_types.")
+
+    # duplicate names within a type: keep the first, warn
+    seen, deduped = set(), []
+    for o in objects:
+        if o.key in seen:
+            print("  ! duplicate %s '%s' ignored (%s)" % (o.type, o.name, o.source_file))
+            continue
+        seen.add(o.key)
+        deduped.append(o)
+    objects = deduped
+
+    found = sorted({o.type for o in objects})
+    print("-" * 66)
+    print("Object types : %s" % ", ".join("%s (%d)" % (
+        t, sum(1 for o in objects if o.type == t)) for t in found))
+    missing = [t for t in root_types if t not in found]
+    if missing:
+        print("  ! WARNING: no objects found for parent type(s): %s" % ", ".join(missing))
+
+    edges = build_graph(objects, root_types, text_scan=not args.no_text_scan)
+    reached = traverse(objects, edges, root_types)
+    rel_rows, unused_rows = build_rows(objects, edges, reached, root_types)
+    summary_rows, status_rows = build_summary(objects, reached, unused_rows, root_types)
+
+    print("Edges found  : %d" % len(edges))
+    print("Relationships: %d rows" % len(rel_rows))
+    print("Unused       : %d rows" % len(unused_rows))
+    print("-" * 66)
+
+    xlsx = os.path.join(out_dir, args.output + ".xlsx")
+    write_excel(xlsx, rel_rows, unused_rows, summary_rows, status_rows,
+                want_summary=not args.no_summary)
+    print("Excel written: %s" % xlsx)
+    print("=" * 66 + "\n")
+
+
+if __name__ == "__main__":
+    main()
