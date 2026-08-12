@@ -1,0 +1,23 @@
+import xml.etree.ElementTree as ET
+from openpyxl import Workbook
+
+SOURCES = {
+    "Applications": ("currentApplicationExported.xml", "Application"),
+    "Rules":        ("CurrentRuleExported.xml",        "Rule"),
+}
+
+wb = Workbook()
+wb.remove(wb.active)
+
+for sheet_name, (xml_file, tag) in SOURCES.items():
+    root = ET.parse(xml_file).getroot()
+    names = sorted({e.get("name") for e in root.iter(tag) if e.get("name")}, key=str.lower)
+
+    ws = wb.create_sheet(sheet_name)
+    ws.append(["Sr No", tag + " Name"])
+    for i, name in enumerate(names, start=1):
+        ws.append([i, name])
+    ws.column_dimensions["B"].width = 55
+    print(f"{sheet_name}: {len(names)} found")
+
+wb.save("IIQ_Objects.xlsx")
